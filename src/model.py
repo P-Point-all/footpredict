@@ -2,7 +2,9 @@ import pandas as pd
 import numpy as np
 from scipy.optimize import minimize
 import scipy.stats as stats
+from scipy.special import logsumexp, expit, logit
 from collections import Counter
+import math
 
 # Base football model class
 class BaseFootballModel:
@@ -400,23 +402,588 @@ class StaticDoublePoisson(BaseFootballModel):
 
 # Dynamic Bivariate Poisson model (cref S.Koopman & R. Lit)
 class DynamicBivariatePoisson(BaseFootballModel):
-    def __init__(self, home_goals, away_goals):
-        self.home_goals = home_goals
-        self.away_goals = away_goals
-        self.likelihood = None
+    """
+    Implementation of the Koopman & Lit model using Bivariate Poisson distribution and time dependance
+    """
+    
+    def __init__(self):
+        super().__init__()
         self.params = None
+        
+    def bivariate_poisson_pdf(self,
+        x: int, y: int, lambda_x: float, lambda_y: float, gamma: float
+    ) -> float:
+        """Compute probability of a realisation for Bivariate Poisson law, BP(lambda_x, lambda_y, gamma).
 
-    def fit(self):
-        # Fit the model to the data and estimate parameters
-        # This is a placeholder for the actual fitting logic
-        pass
+        Args
+        ----------
+        x (int) : Realisation of the first underlying Poisson
+        y (int) : Realisation of the second underlying Poisson
+        lambda_x (float): Parameter of the first underlying Poisson
+        lambda_y : float: Parameter of the second underlying Poisson
+        gamma (float): Covariance parameter of the two underlying Poisson distributioon
+
+        Retour
+        ------
+        float
+            Joint probabilty P(X=x, Y=y).
+        """
+        # Coherence test
+        if x < 0 or y < 0:
+            return 0.0
+
+        log_base = -(lambda_x + lambda_y + gamma)
+        k_max = min(x, y)
+        s = 0.0
+
+        for k in range(k_max + 1):
+            # Computation in log to prevent numerical memory errors
+            log_term = (
+                (x - k) * np.log(max(lambda_x, 1e-12))
+                + (y - k) * np.log(max(lambda_y, 1e-12))
+                + (k * np.log(max(gamma, 1e-12)) if k > 0 else 0.0)
+                - math.lgamma(x - k + 1)
+                - math.lgamma(y - k + 1)
+                - math.lgamma(k + 1)
+            )
+            if gamma == 0.0 and k > 0:
+                continue
+            s += np.exp(log_term)
+
+        return float(np.exp(log_base) * s)
+    
+    def get_intensity_links(self,
+        home_idx: np.ndarray | int,
+        away_idx: np.ndarray | int,
+        delta: float,
+        alpha: np.ndarray,
+        beta: np.ndarray,
+    ) -> tuple[np.ndarray | float, np.ndarray | float]:
+        """Retrieve intensity links for a match or an array of matches
+
+        Args:
+            -home_idx (int or np.ndarray) : Indices of home team
+            -away_idx (int or np.ndarray) : Indices of away team
+            -delta (float) Home advantage
+            -alpha (np.ndarray of size (N_teams,): Offensive intensity vector 
+            -beta (np.ndarray of size (N_teams,): Defensive intensity vector 
+
+        Return:
+            -tuple (lambda_x, lambda_y): Goal intensities for the match or the array of matches
+        """
+        lambda_x = np.exp(delta + alpha[home_idx] - beta[away_idx])
+        lambda_y = np.exp(alpha[away_idx] - beta[home_idx])
+
+        return lambda_x, lambda_y
+    
+    def init_state_space(self,
+        n_teams: int,
+        phi_alpha: float = 0.98,
+        phi_beta: float = 0.98,
+        sigma_alpha: float = 0.04,
+        sigma_beta: float = 0.04,
+    ) -> dict:
+        """
+        Initialize state space vector z_0 and dynamic matrices of the AR(1) process for N teams.
+
+        Args:
+            n_teams (int): Number of teams in the championship
+            phi_alpha, phi_beta (float): Autoregressive coefficients (How long a result affect the future performances)
+            sigma_alpha, sigma_beta (float) : Standard deviation of weekly innovations (How much a team can under/over perform between weeks)
+
+        Return:
+            (dict)
+            - 'dim': Dimension of state vector (2 * n_teams)
+            - 'z0': Initial state vector 
+            - 'P0': Prior covariance matrix
+            - 'Phi': Transition matrix of the AR-process 
+            - 'Q': Variance-Covariance matrix of noise transitions 
+        """
+        dim = 2 * n_teams
+
+        # 1. Unconditionnal Expectation (centered in 0)
+        z0 = np.zeros(dim, dtype=np.float64)
+
+        # 2. Transition matrix of the AR process
+        phi_diag = np.concatenate(
+            [np.full(n_teams, phi_alpha), np.full(n_teams, phi_beta)]
+        )
+        Phi = np.diag(phi_diag)
+
+        # 3. Variance-Covariance matrix of noise transitions 
+        q_diag = np.concatenate(
+            [
+                np.full(n_teams, sigma_alpha**2),
+                np.full(n_teams, sigma_beta**2),
+            ]
+        )
+        Q = np.diag(q_diag)
+
+        # 4. Prior covariance matrix from Lyapunov equation:
+        #P0 = Phi * P0 * Phi^T + Q  =>  P0_ii = Q_ii / (1 - Phi_ii^2)
+        p0_diag = q_diag / (1.0 - phi_diag**2)
+        P0 = np.diag(p0_diag)
+
+        #Prior covariance matrix, Diffuse initialization with sigma_0 = 0.5 to avoid convergence to 0
+        # sigma_0 = 0.5
+        # P0 = np.eye(dim, dtype=np.float64) * (sigma_0**2)
+        
+        return {
+            "dim": dim,
+            "n_teams": n_teams,
+            "z0": z0,
+            "P0": P0,
+            "Phi": Phi,
+            "Q": Q,
+            "phi_alpha": phi_alpha,
+            "phi_beta": phi_beta,
+        }
+
+    def bivariate_poisson_grad_hess(self,
+        x: int, y: int, theta_1: float, theta_2: float, gamma: float
+    ) -> tuple[float, np.ndarray, np.ndarray]:
+        """
+        Compute log-density, gradient (2,) and observed information W = -Hessian (2, 2) with respect to theta = (log(lambda_x), log(lambda_y)).
+        """
+        lx = np.exp(theta_1)
+        ly = np.exp(theta_2)
+
+        p00 = max(self.bivariate_poisson_pdf(x, y, lx, ly, gamma), 1e-300)
+        log_p = np.log(p00)
+
+        # Shifted evaluations (0 if index is negative)
+        p10 = self.bivariate_poisson_pdf(x - 1, y, lx, ly, gamma)
+        p01 = self.bivariate_poisson_pdf(x, y - 1, lx, ly, gamma)
+        p20 = self.bivariate_poisson_pdf(x - 2, y, lx, ly, gamma)
+        p02 = self.bivariate_poisson_pdf(x, y - 2, lx, ly, gamma)
+        p11 = self.bivariate_poisson_pdf(x - 1, y - 1, lx, ly, gamma)
+
+        rx = p10 / p00
+        ry = p01 / p00
+
+        # Gradient 
+        g1 = lx * (rx - 1.0)
+        g2 = ly * (ry - 1.0)
+        grad = np.array([g1, g2], dtype=np.float64)
+
+        # Hessian opposite
+        w11 = -(g1 + (lx**2) * (p20 / p00 - rx**2))
+        w22 = -(g2 + (ly**2) * (p02 / p00 - ry**2))
+        w12 = -(lx * ly * (p11 / p00 - rx * ry))
+
+        W = np.array([[w11, w12], [w12, w22]], dtype=np.float64)
+
+        # Numerical regularisation to guaranty that W is positive definite
+        eigvals, eigvecs = np.linalg.eigh(W)
+        eigvals = np.maximum(eigvals, 1e-4)
+        W = eigvecs @ np.diag(eigvals) @ eigvecs.T
+
+        return log_p, grad, W
+    
+    def kalman_filter_smoother(self,
+        y_tilde_list: list[np.ndarray],
+        H_list: list[np.ndarray],
+        Sigma_list: list[np.ndarray],
+        state_space: dict,
+    ) -> tuple[np.ndarray, float, np.ndarray]:
+        """
+        Execute Kalman filter (forward pass) and RTS Smoother (backward pass) on T weeks.
+
+        Return:
+            z_smooth : np.ndarray of shape (T, 2N) : Conditionnal expectation E_g[z_t | Y_tilde]
+            log_lik_g : float : Exact log-likelihood log g(Y_tilde; psi)
+            P_T : np.ndarray of shape (2N, 2N) : Final filtered covariance matrix at t=T-1
+        """
+        T = len(y_tilde_list)
+        dim = state_space["dim"]
+        Phi = state_space["Phi"]
+        Q = state_space["Q"]
+
+        z_pred = np.zeros((T, dim))
+        P_pred = np.zeros((T, dim, dim))
+        z_filt = np.zeros((T, dim))
+        P_filt = np.zeros((T, dim, dim))
+
+        log_lik_g = 0.0
+        z_curr = state_space["z0"].copy()
+        P_curr = state_space["P0"].copy()
+
+        # --- 1. FORWARD PASS : KALMAN FILTER ---
+        for t in range(T):
+            # Temporal prediction
+            if t == 0:
+                z_p, P_p = z_curr, P_curr
+            else:
+                z_p = Phi @ z_curr
+                P_p = Phi @ P_curr @ Phi.T + Q
+
+            z_pred[t] = z_p
+            P_pred[t] = P_p
+
+            y_t = y_tilde_list[t]
+            H_t = H_list[t]
+            Sigma_t = Sigma_list[t]
+            n_obs = len(y_t)
+
+            # Innovation and innovation's covariance F_t
+            v_t = y_t - H_t @ z_p
+            F_t = H_t @ P_p @ H_t.T + Sigma_t
+
+            # Cholesky inversion for numerical stability
+            L_F = np.linalg.cholesky(F_t)
+            F_inv_v = np.linalg.solve(L_F.T, np.linalg.solve(L_F, v_t))
+            log_det_F = 2.0 * np.sum(np.log(np.diag(L_F)))
+
+            # Contribution to gaussian log-likelihood
+            log_lik_g += -0.5 * (n_obs * np.log(2.0 * np.pi) + log_det_F + v_t @ F_inv_v)
+
+            # Update
+            K_t = P_p @ H_t.T @ np.linalg.solve(L_F.T, np.linalg.solve(L_F, np.eye(n_obs)))
+            z_curr = z_p + K_t @ v_t
+            # Forme de Joseph pour garantir la symétrie et positivité de P_filt
+            # Joseph form to garanty symetry and positivity of P_filt
+            I_KH = np.eye(dim) - K_t @ H_t
+            P_curr = I_KH @ P_p @ I_KH.T + K_t @ Sigma_t @ K_t.T
+
+            z_filt[t] = z_curr
+            P_filt[t] = P_curr
+
+        # --- 2. BACKWARD PASS : RAUCH-TUNG-STRIEBEL SMOOTHER (RTS) ---
+        z_smooth = np.zeros((T, dim))
+        z_smooth[-1] = z_filt[-1]
+
+        for t in range(T - 2, -1, -1):
+            # Smoother gain J_t = P_{t|t} * Phi^T * P_{t+1|t}^{-1}
+            J_t = np.linalg.solve(P_pred[t + 1], Phi @ P_filt[t]).T
+            z_smooth[t] = z_filt[t] + J_t @ (z_smooth[t + 1] - z_pred[t + 1])
+
+        return z_smooth, float(log_lik_g), P_filt[-1]
+    
+
+
+    def evaluate_is_log_likelihood(self,
+        weeks_data: list[dict],
+        delta: float,
+        gamma: float,
+        state_space: dict,
+        crn_eta: np.ndarray,
+        crn_eps: list[np.ndarray],
+        n_laplace_iter: int = 10,
+        return_full_trajectory: bool = False,
+    ) -> tuple[float, np.ndarray, np.ndarray]:
+        """
+        Evaluate approximated marginal log-likelihood by Importance Sampling (CRN)
+
+        Args:
+            - weeks_data (list[dict]) :  Week data + selection matrix for each week of the training data
+            - delta (float) : Home advantage
+            - gamma (float) : Score correlation
+            - state_space (dict) : Actual state space
+            - crn_eta (np.ndarray like (M, T, 2N) ) : N(0,1) pre-generated samples for state noise
+            - crn_eps (list array like (M, 2*K_t) ) : N(0,1) pre-generated samples for mesure noises
+            - return_full_trajectory (bool) : If True, return bayesian expectation of the full trajectory E[Z | Y] for each week, else return only the final state E[Z_T | Y]
+                
+        """
+        T = len(weeks_data)
+        dim = state_space["dim"]
+        M = crn_eta.shape[0]
+        z_hat = np.zeros((T, dim))
+
+        # --- 1. LAPLACE APPROXIMATION (CALIBRATION of GAUSSIAN MODEL) ---
+        for _ in range(n_laplace_iter):
+            y_tilde_list, H_list, Sigma_list, Sigma_chol_list = [], [], [], []
+
+            for t, w in enumerate(weeks_data):
+                K_t = len(w["home_goals"])
+                H_t = w["H"]
+                y_tilde_t = np.zeros(2 * K_t)
+                Sigma_t = np.zeros((2 * K_t, 2 * K_t))
+                Sigma_chol_t = np.zeros((2 * K_t, 2 * K_t))
+
+                # Current log-intensities for all games of week t
+                c_t = np.tile([delta, 0.0], K_t)
+                theta_hat_t = c_t + H_t @ z_hat[t]
+
+                for m_idx in range(K_t):
+                    idx0 = 2 * m_idx
+                    _, grad, W = self.bivariate_poisson_grad_hess(
+                        w["home_goals"][m_idx],
+                        w["away_goals"][m_idx],
+                        theta_hat_t[idx0],
+                        theta_hat_t[idx0 + 1],
+                        gamma,
+                    )
+                    W_inv = np.linalg.inv(W)
+                    y_tilde_t[idx0 : idx0 + 2] = (
+                        theta_hat_t[idx0 : idx0 + 2]
+                        - c_t[idx0 : idx0 + 2]
+                        + W_inv @ grad
+                    )
+                    Sigma_t[idx0 : idx0 + 2, idx0 : idx0 + 2] = W_inv
+                    Sigma_chol_t[idx0 : idx0 + 2, idx0 : idx0 + 2] = np.linalg.cholesky(W_inv)
+
+                y_tilde_list.append(y_tilde_t)
+                H_list.append(H_t)
+                Sigma_list.append(Sigma_t)
+                Sigma_chol_list.append(Sigma_chol_t)
+
+            z_new, log_lik_g, P_T = self.kalman_filter_smoother(
+                y_tilde_list, H_list, Sigma_list, state_space
+            )
+            if np.max(np.abs(z_new - z_hat)) < 1e-4:
+                z_hat = z_new
+                break
+            z_hat = z_new
+
+        # --- 2. MONTE CARLO IMPORTANCE SAMPLING (SIMULATION SMOOTHER) ---
+        Phi = state_space["Phi"]
+        Q_chol = np.sqrt(np.diag(state_space["Q"]))
+        P0_chol = np.sqrt(np.diag(state_space["P0"]))
+
+        log_weights = np.zeros(M)
+
+        all_Z_draws = np.zeros((M, T, dim)) if return_full_trajectory else None
+        
+        for m in range(M):
+            # Generation of synthetical trajectory z+ via the CRN
+            z_plus = np.zeros((T, dim))
+            z_plus[0] = P0_chol * crn_eta[m, 0]
+            for t in range(1, T):
+                z_plus[t] = Phi @ z_plus[t - 1] + Q_chol * crn_eta[m, t]
+
+            # Synthetical Pseudo-observations y+ and differences (y_tilde - y+)
+            y_diff_list = []
+            for t, w in enumerate(weeks_data):
+                y_plus_t = H_list[t] @ z_plus[t] + Sigma_chol_list[t] @ crn_eps[t][m]
+                y_diff_list.append(y_tilde_list[t] - y_plus_t)
+
+            # Smoothing of the differences -> exact sampling Z^(m) ~ g(Z | Y_tilde)
+            z_diff_smooth, _, _ = self.kalman_filter_smoother(
+                y_diff_list, H_list, Sigma_list, state_space
+            )
+            Z_draw = z_plus + z_diff_smooth
+            # Store the drawed path
+            if return_full_trajectory:
+                all_Z_draws[m] = Z_draw
+                
+            # log-ratio : log p(Y | Z^(m)) - log g(Y_tilde | Z^(m))
+            log_p_Y_given_Z = 0.0
+            log_g_Ytilde_given_Z = 0.0
+
+            for t, w in enumerate(weeks_data):
+                K_t = len(w["home_goals"])
+                H_t = H_list[t]
+                c_t = np.tile([delta, 0.0], K_t)
+                theta_t = c_t + H_t @ Z_draw[t]
+
+                # Gaussian log-density of mesure log g(y_tilde_t | z_t^(m))
+                resid = y_tilde_list[t] - H_t @ Z_draw[t]
+                log_g_Ytilde_given_Z += -0.5 * (
+                    resid @ np.linalg.solve(Sigma_list[t], resid)
+                )
+
+                # Exact Bivariate Poisson log-density log p(y_t | z_t^(m))
+                for m_idx in range(K_t):
+                    lx = np.exp(theta_t[2 * m_idx])
+                    ly = np.exp(theta_t[2 * m_idx + 1])
+                    p_val = max(
+                        self.bivariate_poisson_pdf(
+                            w["home_goals"][m_idx], w["away_goals"][m_idx], lx, ly, gamma
+                        ),
+                        1e-300,
+                    )
+                    log_p_Y_given_Z += np.log(p_val)
+
+            log_weights[m] = log_p_Y_given_Z - log_g_Ytilde_given_Z
+
+        # Final estimator via log-sum-exp to avoid underflow
+        log_likelihood = log_lik_g + (logsumexp(log_weights) - np.log(M))
+        
+        if not return_full_trajectory:
+            return float(log_likelihood)
+
+        # --- 3. BAYESIAN EXPECTATION ---
+        # Numerically stable normalisation of weights via logsumexp
+        log_norm_weights = log_weights - logsumexp(log_weights)
+        weights = np.exp(log_norm_weights)  # Somme = 1, forme (M,)
+
+        # Ponderated mean over the M simulations -> shape (T, 2N)
+        z_tilde = np.tensordot(weights, all_Z_draws, axes=(0, 0))
+
+        # Standard deviation at each time t -> shape (T, 2N)
+        z_var = np.tensordot(weights, (all_Z_draws - z_tilde) ** 2, axes=(0, 0))
+        z_std = np.sqrt(z_var)
+        
+        ESS = 1/sum(weights**2)
+        
+        print("Max |z_hat|:", np.max(np.abs(z_hat)))
+        print("Max |all_Z_draws|:", np.max(np.abs(all_Z_draws)))
+        print("Min/Max weights:", np.min(weights), np.max(weights))
+        print("Effective Sample Size:", ESS)
+        
+        return float(log_likelihood), z_tilde, z_std, P_T
+    
+    def build_weeks_structure(self,df_train: pd.DataFrame ) -> list[dict]:
+        """
+        Pre-construct week matrices once before optimisation.
+        
+        Args:
+            - df_train (pd.Dataframe) : Training data
+        
+        Returns:
+            - (list[dict]) : Week data + selection matrix for each week of the training data
+        """
+        weeks_data = []
+        for _, df_w in df_train.groupby("t", sort=True):
+            h_idx = df_w["home_team"].map(self.team_to_idx).to_numpy()
+            a_idx = df_w["away_team"].map(self.team_to_idx).to_numpy()
+            hg = df_w["home_goals"].astype(int).to_numpy()
+            ag = df_w["away_goals"].astype(int).to_numpy()
+            K_t = len(df_w)
+
+            # H_t shape (2*K_t, 2*N)
+            H_t = np.zeros((2 * K_t, 2 * self.n_teams), dtype=np.float64)
+            for m in range(K_t):
+                # Line 2m : log(lambda_x) - delta = alpha[home] - beta[away]
+                H_t[2 * m, h_idx[m]] = 1.0
+                H_t[2 * m, self.n_teams + a_idx[m]] = -1.0
+                # Line 2m+1 : log(lambda_y) = alpha[away] - beta[home]
+                H_t[2 * m + 1, a_idx[m]] = 1.0
+                H_t[2 * m + 1, self.n_teams + h_idx[m]] = -1.0
+
+            weeks_data.append(
+                {
+                    "home_idx": h_idx,
+                    "away_idx": a_idx,
+                    "home_goals": hg,
+                    "away_goals": ag,
+                    "H": H_t,
+                }
+            )
+        return weeks_data
+
+    def fit(self,df : pd.DataFrame, n_simulations_is: int = 20):
+        """
+        Estimate hyper-parameters by Simulated Maximum Likelihood (BFGS + IS)
+        
+        Args:
+            - df (pd.Dataframe): Training data
+            - n_simulations_is (int) : Number of iterations for Importance Sampling (IS) (M of Monte Carlo)
+        
+        Returns:
+         - params (dict) : Estimated hyper-parameters
+         - z_hat (np.ndarray) : Smoothed state vector for each week t
+         - P_T (np.ndarray) : Final filtered covariance matrix at t=T-1
+        """
+        
+        # If training DataFrame is not provided, use the one specified at instantiation
+        if df is None:
+            if self.df_train is None:
+                raise ValueError("No training DataFrame provided.")
+            df = self.df_train
+        elif self.df_train is None:
+            self.df_train = df
+            
+        self._fit_team_indices(df)
+        weeks_data = self.build_weeks_structure(df)
+        T = len(weeks_data)
+        dim = 2 * self.n_teams
+
+        # Pregeneration of Common Random Numbers (CRN)
+        rng = np.random.default_rng(seed=42)
+        crn_eta = rng.standard_normal((n_simulations_is, T, dim))
+        crn_eps = [
+            rng.standard_normal((n_simulations_is, 2 * len(w["home_goals"])))
+            for w in weeks_data
+        ]
+
+        # Initial candidate : delta=0.25, gamma=0.10, phi=0.98, sigma=0.04
+        psi_init = np.array(
+            [0.25, np.log(0.10), logit(0.98), logit(0.98), np.log(0.04), np.log(0.04)]
+        )
+
+        def neg_log_lik(psi_raw: np.ndarray) -> float:
+            delta = psi_raw[0]
+            gamma = np.exp(np.clip(psi_raw[1], -10.0, 2.0))
+            phi_a = expit(np.clip(psi_raw[2], -10.0, 10.0))
+            phi_b = expit(np.clip(psi_raw[3], -10.0, 10.0))
+            sig_a = np.exp(np.clip(psi_raw[4], -8.0, 1.0))
+            sig_b = np.exp(np.clip(psi_raw[5], -8.0, 1.0))
+
+            ss = self.init_state_space(
+                n_teams=self.n_teams,
+                phi_alpha=phi_a,
+                phi_beta=phi_b,
+                sigma_alpha=sig_a,
+                sigma_beta=sig_b,
+            )
+            ll = self.evaluate_is_log_likelihood(
+                weeks_data, delta, gamma, ss, crn_eta, crn_eps
+            )
+            return -ll
+
+        #BFGS Optimisation
+        res = minimize(
+            neg_log_lik,
+            x0=psi_init,
+            method="BFGS",
+            options={"gtol": 1e-3, "maxiter": 60, "disp": True},
+        )
+
+        # Extraction of optimal parameters
+        psi_opt = res.x
+        params = {
+            "delta": float(psi_opt[0]),
+            "gamma": float(np.exp(psi_opt[1])),
+            "phi_alpha": float(expit(psi_opt[2])),
+            "phi_beta": float(expit(psi_opt[3])),
+            "sigma_alpha": float(np.exp(psi_opt[4])),
+            "sigma_beta": float(np.exp(psi_opt[5])),
+        }
+
+        ss_opt = self.init_state_space(
+            self.n_teams,
+            params["phi_alpha"],
+            params["phi_beta"],
+            params["sigma_alpha"],
+            params["sigma_beta"],
+        )
+        
+        #Simulation of final z_T
+        M_final = 200
+        rng_final = np.random.default_rng(seed=123)
+        crn_eta_final = rng_final.standard_normal((M_final, T, dim))
+        crn_eps_final = [
+            rng_final.standard_normal((M_final, 2 * len(w["home_goals"])))
+            for w in weeks_data
+        ]
+        _, z_tilde, z_std, P_T = self.evaluate_is_log_likelihood(
+            weeks_data, params["delta"], params["gamma"], ss_opt, crn_eta_final, crn_eps_final, return_full_trajectory=True)
+        
+
+        return params, z_tilde, z_std, P_T, ss_opt
 
     def predict(self, home_team, away_team):
         # Predict the outcome of a match between home_team and away_team
         # This is a placeholder for the actual prediction logic
         pass
+    
+    def predict_proba(self, home_team, away_team):
+        # Predict the outcome of a match between home_team and away_team
+        # This is a placeholder for the actual prediction logic
+        pass
+    
+    def predict_result(self, home_team, away_team):
+        # Predict the outcome of a match between home_team and away_team
+        # This is a placeholder for the actual prediction logic
+        pass
 
-    def evaluate(self, test_data):
+    def predict_season(self, test_data):
         # Evaluate the model's performance on test_data
         # This is a placeholder for the actual evaluation logic
         pass
+    
+    def predict_season_proba(self, test_data):
+            # Evaluate the model's performance on test_data
+            # This is a placeholder for the actual evaluation logic
+            pass

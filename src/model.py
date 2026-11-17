@@ -272,7 +272,6 @@ class StaticDoublePoisson(BaseFootballModel):
                     score_prob[f"{h_goal}-{a_goal}"] = self.poisson_pdf(h_goal, lambda_home) * self.poisson_pdf(a_goal, lambda_away)
             
             empirical_results = dict(sorted(score_prob.items(), key=lambda x: x[1], reverse=True))
-
             return empirical_results
  
     def predict_result(self, home_team, away_team):
@@ -975,19 +974,85 @@ class DynamicBivariatePoisson(BaseFootballModel):
         return 0
 
     def predict(self, home_team, away_team):
-        # Predict the outcome of a match between home_team and away_team
-        # This is a placeholder for the actual prediction logic
-        pass
+        """
+        Predict a score for a game between home_team and away_team using trivariate reduction
+        """
+        # Get the coefficients for home and away teams
+        alpha_h = self.alpha.get(home_team, 0)[-1]
+        beta_h = self.beta.get(home_team, 0)[-1]
+        alpha_a = self.alpha.get(away_team, 0)[-1]
+        beta_a = self.beta.get(away_team, 0)[-1]
+        
+        # Compute lambdas for both teams and correlation
+        lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
+        lambda_away = np.exp(alpha_a - beta_h)
+        lambda_corr = self.params["gamma"]
+        
+        #Simulate the scored goals
+        home_goals = np.random.poisson(lambda_home,1)[0] #Z1
+        away_goals = np.random.poisson(lambda_away,1)[0] #Z2
+        # Transform it into bivariate Poisson with trivariate reduction (Holgate 1964)
+        corr = np.random.poisson(lambda_corr,1)[0] #Z3
+        home_goals += corr #X = Z1 + Z3
+        away_goals += corr #Y = Z2 + Z3
+        
+        return {
+        home_team: home_goals ,
+        away_team: away_goals
+    }
     
     def predict_proba(self, home_team, away_team):
-        # Predict the outcome of a match between home_team and away_team
-        # This is a placeholder for the actual prediction logic
-        pass
+        """
+        Predict the probability of the exact scores for a match between home_team and away_team
+        """
+        # Get the coefficients for home and away teams
+        alpha_h = self.alpha.get(home_team, 0)[-1]
+        beta_h = self.beta.get(home_team, 0)[-1]
+        alpha_a = self.alpha.get(away_team, 0)[-1]
+        beta_a = self.beta.get(away_team, 0)[-1]
+        
+        # Compute lambdas for both teams
+        lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
+        lambda_away = np.exp(alpha_a - beta_h)
+        
+        # Possible home and away goals
+        possible_goals = np.arange(0, 11)
+        
+        # Compute the theoretical probabilities of each score using the Bivariate Poisson pdf
+        score_prob = dict()
+        for h_goal in possible_goals:
+            for a_goal in possible_goals:
+                score_prob[f"{h_goal}-{a_goal}"] = self.bivariate_poisson_pdf(h_goal, a_goal, lambda_home, lambda_away, self.params["gamma"])
+        
+        empirical_results = dict(sorted(score_prob.items(), key=lambda x: x[1], reverse=True))
+        return empirical_results
     
     def predict_result(self, home_team, away_team):
-        # Predict the outcome of a match between home_team and away_team
-        # This is a placeholder for the actual prediction logic
-        pass
+
+        """
+        Predict the probability of each outcome for a match between home_team and away_team.
+        This method is exactly the same as the StaticDoublePoissonModel as for simulating Bivariate Poisson, we use trivariate reduction but the outcome is not impacted by 
+        the correlation random variable, if we remove it, we get exactly the same outcome (Victory/Draw/Lose for home team) and only 2 independent Poisson rv.
+        """
+        # Get the coefficients for home and away teams
+        alpha_h = self.alpha.get(home_team, 0)[-1]
+        beta_h = self.beta.get(home_team, 0)[-1]
+        alpha_a = self.alpha.get(away_team, 0)[-1]
+        beta_a = self.beta.get(away_team, 0)[-1]
+        
+        # Compute lambdas for both teams
+        lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
+        lambda_away = np.exp(alpha_a - beta_h)
+        
+        #Simulate the probability of the outcomes using Skellam distribution
+        prob_draw = stats.skellam.pmf(0, lambda_home, lambda_away)
+        prob_away = stats.skellam.cdf(-1, lambda_home, lambda_away)
+        prob_home = 1 - stats.skellam.cdf(0, lambda_home, lambda_away)
+        return {
+            home_team: round(prob_home, 3),
+            "Draw": round(prob_draw, 3),
+            away_team: round(prob_away, 3)
+        }
 
     def predict_season(self, test_data):
         # Evaluate the model's performance on test_data

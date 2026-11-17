@@ -114,6 +114,9 @@ class StaticDoublePoisson(BaseFootballModel):
     def __init__(self):
         super().__init__()
         self.params = None
+    
+    def poisson_pdf(self,x:int, intensity: float):
+        return intensity**x * np.exp(-intensity) / math.factorial(x)
         
     def prepare_design_matrix(self, df: pd.DataFrame):
         """
@@ -166,7 +169,7 @@ class StaticDoublePoisson(BaseFootballModel):
 
         return X, Y
     
-    def _negative_log_likelihood(self, params, X, Y):
+    def _negative_log_likelihood(self,params, X, Y):
         """
         Compute Negative Log-Likelihood for a Poisson distribution
         """
@@ -245,7 +248,7 @@ class StaticDoublePoisson(BaseFootballModel):
         away_team: away_goals
     }
     
-    def predict_proba(self, home_team, away_team , n_simu:int=1000):
+    def predict_proba(self, home_team, away_team):
             """
             Predict the probability of the exact scores for a match between home_team and away_team
             """
@@ -259,17 +262,17 @@ class StaticDoublePoisson(BaseFootballModel):
             lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
             lambda_away = np.exp(alpha_a - beta_h)
             
-            #Simulate the scored goals for n matches
-            home_goals = np.random.poisson(lambda_home,n_simu)
-            away_goals = np.random.poisson(lambda_away,n_simu)
-            #List with all the results
-            simulated_scores = [f"{h}-{a}" for h, a in zip(home_goals, away_goals)]
-            #Count the occurences of each score
-            counts = Counter(simulated_scores)
-            # Normalization and sort of the dictionnary
-            empirical_results = {score: occurrences / n_simu for score, occurrences in counts.items()}
-            empirical_results = dict(sorted(empirical_results.items(), key=lambda x: x[1], reverse=True))
+            # Possible home and away goals
+            possible_goals = np.arange(0, 11)
             
+            # Compute the theoretical probabilities of each score using the Poisson distribution (as Poisson variables are independant)
+            score_prob = dict()
+            for h_goal in possible_goals:
+                for a_goal in possible_goals:
+                    score_prob[f"{h_goal}-{a_goal}"] = self.poisson_pdf(h_goal, lambda_home) * self.poisson_pdf(a_goal, lambda_away)
+            
+            empirical_results = dict(sorted(score_prob.items(), key=lambda x: x[1], reverse=True))
+
             return empirical_results
  
     def predict_result(self, home_team, away_team):

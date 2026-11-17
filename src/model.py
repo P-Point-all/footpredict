@@ -864,6 +864,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
             )
         return weeks_data
 
+    # TODO: Add kappa parameter for moral dynamic impact on coefficients
     def fit(self,df : pd.DataFrame, n_simulations_is: int = 20):
         """
         Estimate hyper-parameters by Simulated Maximum Likelihood (BFGS + IS) and fit the best trajectory.
@@ -967,6 +968,8 @@ class DynamicBivariatePoisson(BaseFootballModel):
         # Storing offensive and defensive coefficients in dictionnary with team names as key using mapping
         self.alpha = {team: z_tilde[:,i] for i, team in self.idx_to_team.items()}
         self.beta = {team: z_tilde[:,self.n_teams + i] for i, team in self.idx_to_team.items()}
+        self.alpha_std = {team: z_std[:,i] for i, team in self.idx_to_team.items()}
+        self.beta_std = {team: z_std[:,self.n_teams + i] for i, team in self.idx_to_team.items()}
         
         # Storing error matrix at week T and optimal initial state space
         self.P_T = P_T
@@ -1054,12 +1057,121 @@ class DynamicBivariatePoisson(BaseFootballModel):
             away_team: round(prob_away, 3)
         }
 
-    def predict_season(self, test_data):
-        # Evaluate the model's performance on test_data
-        # This is a placeholder for the actual evaluation logic
-        pass
+    def predict_season(self, season : pd.DataFrame):
+        """
+        Predict the ranking for the given season dynamically.
+        """
+        #Split the season
+        played, left = self._split_matches(season)
+        left = left.copy()
+        
+        # Group the left matches by week
+        weeks_groups = list(left.groupby("t", sort=True))
+        total_weeks = len(weeks_groups)
+        simulated_weeks = []
+        
+        # Get team coefficients time series
+        alpha_series = self.alpha
+        beta_series = self.beta
+        # Get last team coefficients
+        alpha_curr = np.array([self.alpha[team][-1] for team in self.teams], dtype=np.float64)
+        beta_curr = np.array([self.beta[team][-1] for team in self.teams], dtype=np.float64)
+        
+        # Get model params
+        delta = self.params["delta"]
+        gamma = self.params["gamma"]
+        phi_a = self.params["phi_alpha"]
+        phi_b = self.params["phi_beta"]
+        sig_a = self.params["sigma_alpha"]
+        sig_b = self.params["sigma_beta"]
+        
+        for i, (t_week, df_week) in enumerate(weeks_groups):
+            # Update alpha and beta coefficient for the new week before simulating it
+            alpha_curr = phi_a * alpha_curr + np.random.normal(0, sig_a)
+            beta_curr = phi_b * beta_curr + np.random.normal(0,sig_b)
+            
+            # Add new coeff values in the time series
+            for idx, team in enumerate(self.teams):
+                alpha_series[team] = np.append(alpha_series[team], float(alpha_curr[idx]))
+                beta_series[team] = np.append(beta_series[team], float(beta_curr[idx]))
+
+            # Team indices for the week
+            h_idx = df_week["home_team"].map(self.team_to_idx).to_numpy()
+            a_idx = df_week["away_team"].map(self.team_to_idx).to_numpy()
+                
+            # Lambda values for each match
+            lambda_x = np.exp(delta + alpha_curr[h_idx] - beta_curr[a_idx])
+            lambda_y = np.exp(alpha_curr[a_idx] - beta_curr[h_idx])
+            
+            # Trivariate reduction
+            n_matches = len(df_week)
+            z1 = np.random.poisson(lambda_x)
+            z2 = np.random.poisson(lambda_y)
+            z3 = np.random.poisson(gamma, size=n_matches)
+            
+            # Simulation
+            df_week_sim = df_week.copy()
+            df_week_sim["home_goals"] = z1 + z3
+            df_week_sim["away_goals"] = z2 + z3
+            df_week_sim["played"] = True
+            
+            # Add the simulated week in a list to merge later with the played matches
+            simulated_weeks.append(df_week_sim)
+        
+        # Rebuild the DataFrame with all the simulated weeks
+        left_sim = pd.concat(simulated_weeks, ignore_index=True)
+        # Merge back both played and simulated matches
+        season_sim = pd.concat([played,left_sim],ignore_index=True)
+        
+        # Compute standings
+        standings = self._compute_standings(season_sim)
+        
+        return standings, season_sim, alpha_series, beta_series
     
-    def predict_season_proba(self, test_data):
-            # Evaluate the model's performance on test_data
-            # This is a placeholder for the actual evaluation logic
-            pass
+    def predict_season_proba(self, season : pd.DataFrame, n_simu = 100, stats: bool= True):
+        """
+        Predict the ranking probabilities over multiple simulated seasons by simulating them dynamically
+        """
+        # List to score ranks
+        records = []
+        
+        for sim_id in range (n_simu):
+            #Simulate season
+            standings, _ , _ , _ = self.predict_season(season)
+            # Store ranks
+            sim_data = standings[['team', 'rank']].copy()
+            sim_data['sim_id'] = sim_id
+            records.append(sim_data)
+        
+        #Concatenate all simulation results
+        all_sims_df = pd.concat(records, ignore_index=True)
+        #Rank occurence matrix
+        rank_counts = pd.crosstab(
+            index=all_sims_df['team'], 
+            columns=all_sims_df['rank']
+        )
+        
+        # Compute general statistics
+        if stats:
+            # Rank probability matrix
+            rank_probs = (rank_counts / n_simu * 100).round(1)
+            # Title probability
+            title_prob = rank_probs[1]
+
+            # UCL qualification probability
+            top_4_cols = [c for c in [1, 2, 3, 4] if c in rank_probs.columns]
+            top_4_prob = rank_probs[top_4_cols].sum(axis=1)
+
+            # Direct relegation probability
+            relegation_cols = [c for c in [17, 18] if c in rank_probs.columns]
+            relegation_prob = rank_probs[relegation_cols].sum(axis=1)
+
+            # Recap
+            season_recap = pd.DataFrame({
+                "Title (%)": title_prob,
+                "Top 4 (%)": top_4_prob,
+                "Relegation (%)": relegation_prob
+            }).sort_values(by="Title (%)", ascending=False)
+            print(season_recap)
+            
+        return rank_counts

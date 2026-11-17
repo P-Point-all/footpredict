@@ -864,16 +864,11 @@ class DynamicBivariatePoisson(BaseFootballModel):
 
     def fit(self,df : pd.DataFrame, n_simulations_is: int = 20):
         """
-        Estimate hyper-parameters by Simulated Maximum Likelihood (BFGS + IS)
+        Estimate hyper-parameters by Simulated Maximum Likelihood (BFGS + IS) and fit the best trajectory.
         
         Args:
             - df (pd.Dataframe): Training data
             - n_simulations_is (int) : Number of iterations for Importance Sampling (IS) (M of Monte Carlo)
-        
-        Returns:
-         - params (dict) : Estimated hyper-parameters
-         - z_hat (np.ndarray) : Smoothed state vector for each week t
-         - P_T (np.ndarray) : Final filtered covariance matrix at t=T-1
         """
         
         # If training DataFrame is not provided, use the one specified at instantiation
@@ -940,6 +935,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
             "sigma_alpha": float(np.exp(psi_opt[4])),
             "sigma_beta": float(np.exp(psi_opt[5])),
         }
+        
 
         ss_opt = self.init_state_space(
             self.n_teams,
@@ -960,8 +956,20 @@ class DynamicBivariatePoisson(BaseFootballModel):
         _, z_tilde, z_std, P_T = self.evaluate_is_log_likelihood(
             weeks_data, params["delta"], params["gamma"], ss_opt, crn_eta_final, crn_eps_final, return_full_trajectory=True)
         
-
-        return params, z_tilde, z_std, P_T, ss_opt
+        #Storing optimal parameters
+        self.params = params
+        
+        # Storing home advantage
+        self.home_advantage = self.params["delta"]
+        
+        # Storing offensive and defensive coefficients in dictionnary with team names as key using mapping
+        self.alpha = {team: z_tilde[:,i] for i, team in self.idx_to_team.items()}
+        self.beta = {team: z_tilde[:,self.n_teams + i] for i, team in self.idx_to_team.items()}
+        
+        # Storing error matrix at week T and optimal initial state space
+        self.P_T = P_T
+        self.ss_opt = ss_opt
+        return 0
 
     def predict(self, home_team, away_team):
         # Predict the outcome of a match between home_team and away_team

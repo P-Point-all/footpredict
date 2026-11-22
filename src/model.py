@@ -5,9 +5,11 @@ import scipy.stats as stats
 from scipy.special import logsumexp, expit, logit
 from collections import Counter
 import math
+from abc import ABC, abstractmethod
+from typing import Any
 
 # Base football model class
-class BaseFootballModel:
+class BaseFootballModel(ABC):
     """
     Base class for Football models
     Need to specify the training DataFrame at instantiation to be able to use the dynamic prediction of a season
@@ -18,8 +20,10 @@ class BaseFootballModel:
         self.team_to_idx = {}
         self.idx_to_team = {}
         self.n_teams = 0
+        self.alpha: dict[str, Any] = {}
+        self.beta: dict[str, Any] = {}
         self.df_train = df_train
-
+    
     def _fit_team_indices(self, df: pd.DataFrame):
         """Identify unique team names and generate index mapping. Usefull to manipulate matrices instead of DataFrames
         """
@@ -102,7 +106,21 @@ class BaseFootballModel:
 
         return standings
         
+    @abstractmethod
+    def fit(self, df: pd.DataFrame, **kwargs: Any) -> Any:
+        pass
 
+    @abstractmethod
+    def predict_proba(self, home_team: str, away_team: str, **kwargs: Any) -> dict[str, float]:
+        pass
+
+    @abstractmethod
+    def predict_result(self, home_team: str, away_team: str, **kwargs: Any) -> dict[str, float]:
+        pass
+
+    @abstractmethod
+    def predict_season(self, season_df: pd.DataFrame, **kwargs: Any) -> Any:
+        pass
 
 # Classic Double Poisson model
 
@@ -182,7 +200,7 @@ class StaticDoublePoisson(BaseFootballModel):
         
         return nll
 
-    def fit(self, df: pd.DataFrame):
+    def fit(self, df: pd.DataFrame, **kwargs: Any):
         """
         Parameter Estimation of the model by minimizing the NLL
         """
@@ -214,19 +232,19 @@ class StaticDoublePoisson(BaseFootballModel):
         )
         
         if result.success:
-            # Store optimal params
-            self.params = result.x
+            # Get optimal coefficients
+            opt_coeff = result.x
             
             # Storing home advantage
-            self.home_advantage = self.params[0]
+            self.params = {"delta": float(opt_coeff[0])}
             
             # Storing offensive and defensive coefficients in dictionnary with team names as key using mapping
-            self.alpha = {team: self.params[1 + i] for i, team in self.idx_to_team.items()}
-            self.beta = {team: self.params[1 + self.n_teams + i] for i, team in self.idx_to_team.items()}
+            self.alpha = {team: float(opt_coeff[1 + i]) for i, team in self.idx_to_team.items()}
+            self.beta = {team: float(opt_coeff[1 + self.n_teams + i]) for i, team in self.idx_to_team.items()}
         else:
             raise ValueError(f"Optimization failed : {result.message}")
 
-    def predict(self, home_team, away_team):
+    def predict(self, home_team, away_team, **kwargs: Any) -> dict[str,int]:
         """
         Predict a score for a match between home_team and away_team
         """
@@ -237,7 +255,7 @@ class StaticDoublePoisson(BaseFootballModel):
         beta_a = self.beta.get(away_team, 0)
         
         # Compute lambdas for both teams
-        lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
+        lambda_home = np.exp(self.params["delta"] + alpha_h - beta_a)
         lambda_away = np.exp(alpha_a - beta_h)
         
         #Simulate the scored goals
@@ -248,7 +266,7 @@ class StaticDoublePoisson(BaseFootballModel):
         away_team: away_goals
     }
     
-    def predict_proba(self, home_team, away_team):
+    def predict_proba(self, home_team, away_team, **kwargs: Any) -> dict[str,float]:
             """
             Predict the probability of the exact scores for a match between home_team and away_team
             """
@@ -259,7 +277,7 @@ class StaticDoublePoisson(BaseFootballModel):
             beta_a = self.beta.get(away_team, 0)
             
             # Compute lambdas for both teams
-            lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
+            lambda_home = np.exp(self.params["delta"] + alpha_h - beta_a)
             lambda_away = np.exp(alpha_a - beta_h)
             
             # Possible home and away goals
@@ -274,7 +292,7 @@ class StaticDoublePoisson(BaseFootballModel):
             empirical_results = dict(sorted(score_prob.items(), key=lambda x: x[1], reverse=True))
             return empirical_results
  
-    def predict_result(self, home_team, away_team):
+    def predict_result(self, home_team, away_team, **kwargs: Any) -> dict[str,float]:
             """
             Predict the probability of each outcome for a match between home_team and away_team
             """
@@ -285,7 +303,7 @@ class StaticDoublePoisson(BaseFootballModel):
             beta_a = self.beta.get(away_team, 0)
             
             # Compute lambdas for both teams
-            lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
+            lambda_home = np.exp(self.params["delta"] + alpha_h - beta_a)
             lambda_away = np.exp(alpha_a - beta_h)
             
             #Simulate the probability of the outcomes using Skellam distribution
@@ -298,7 +316,7 @@ class StaticDoublePoisson(BaseFootballModel):
         away_team: round(prob_away, 3)
     }
 
-    def predict_season(self, season : pd.DataFrame, dynamic: bool = True):
+    def predict_season(self, season : pd.DataFrame, **kwargs: Any) -> tuple[pd.DataFrame,pd.DataFrame]:
         """
         Predict the ranking for the given season dynamically.
         If dynamic=True, after each week, we update the coefficients by adding the simulated results in the training DataFrame.
@@ -324,7 +342,7 @@ class StaticDoublePoisson(BaseFootballModel):
             beta_a = df_week["away_team"].map(self.beta).fillna(0).to_numpy()   
                 
             # Lambda computation for each match
-            l_home = np.exp(self.home_advantage + alpha_h - beta_a)
+            l_home = np.exp(self.params["delta"] + alpha_h - beta_a)
             l_away = np.exp(alpha_a - beta_h)
             
             # Simulation
@@ -336,9 +354,8 @@ class StaticDoublePoisson(BaseFootballModel):
             simulated_weeks.append(df_week)
             
             # Retraining the model with the new simulated week to update the coefficients for the next week
-            if dynamic and i < total_weeks - 1:
-                df_train_bis = pd.concat([df_train_bis, df_week], ignore_index=True)
-                self.fit(df_train_bis)
+            df_train_bis = pd.concat([df_train_bis, df_week], ignore_index=True)
+            self.fit(df_train_bis)
         
         # Rebuild the DataFrame with all the simulated weeks
         left_sim = pd.concat(simulated_weeks, ignore_index=True)
@@ -350,14 +367,10 @@ class StaticDoublePoisson(BaseFootballModel):
         
         return standings, season_sim
     
-    def predict_season_proba(self, season : pd.DataFrame, n_simu = 100,dynamic: bool= True, stats: bool= True):
+    def predict_season_proba(self, season : pd.DataFrame, n_simu = 100,**kwargs: Any) -> tuple[pd.DataFrame,pd.DataFrame]:
         """
         Predict the ranking probabilities over multiple simulated seasons by simulating them dynamically
         """
-        # Get team names
-        unique_teams = sorted(
-                    list(set(season["home_team"].unique()) | set(season["away_team"].unique()))
-                )
         # List to score ranks
         records = []
         
@@ -378,29 +391,27 @@ class StaticDoublePoisson(BaseFootballModel):
         )
         
         # Compute general statistics
-        if stats:
-            # Rank probability matrix
-            rank_probs = (rank_counts / n_simu * 100).round(1)
-            # Title probability
-            title_prob = rank_probs[1]
+        # Rank probability matrix
+        rank_probs = (rank_counts / n_simu * 100).round(1)
+        # Title probability
+        title_prob = rank_probs[1]
 
-            # UCL qualification probability
-            top_4_cols = [c for c in [1, 2, 3, 4] if c in rank_probs.columns]
-            top_4_prob = rank_probs[top_4_cols].sum(axis=1)
+        # UCL qualification probability
+        top_4_cols = [c for c in [1, 2, 3, 4] if c in rank_probs.columns]
+        top_4_prob = rank_probs[top_4_cols].sum(axis=1)
 
-            # Direct relegation probability
-            relegation_cols = [c for c in [17, 18] if c in rank_probs.columns]
-            relegation_prob = rank_probs[relegation_cols].sum(axis=1)
+        # Direct relegation probability
+        relegation_cols = [c for c in [17, 18] if c in rank_probs.columns]
+        relegation_prob = rank_probs[relegation_cols].sum(axis=1)
 
-            # Recap
-            season_recap = pd.DataFrame({
-                "Title (%)": title_prob,
-                "Top 4 (%)": top_4_prob,
-                "Relegation (%)": relegation_prob
-            }).sort_values(by="Title (%)", ascending=False)
-            print(season_recap)
+        # Recap
+        season_recap = pd.DataFrame({
+            "Title (%)": title_prob,
+            "Top 4 (%)": top_4_prob,
+            "Relegation (%)": relegation_prob
+        }).sort_values(by="Title (%)", ascending=False)
             
-        return rank_counts
+        return rank_counts, season_recap
 
 # Dynamic Bivariate Poisson model (cref S.Koopman & R. Lit)
 class DynamicBivariatePoisson(BaseFootballModel):
@@ -506,12 +517,12 @@ class DynamicBivariatePoisson(BaseFootballModel):
         # 1. Unconditionnal Expectation (centered in 0)
         z0 = np.zeros(dim, dtype=np.float64)
 
-        # 2. Transition matrix of the AR process
+        # 2. Transition matrices of the AR process
         phi_diag = np.concatenate(
             [np.full(n_teams, phi_alpha), np.full(n_teams, phi_beta)]
         )
         Phi = np.diag(phi_diag)
-
+        
         # 3. Variance-Covariance matrix of noise transitions 
         q_diag = np.concatenate(
             [
@@ -728,7 +739,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
                 H_list.append(H_t)
                 Sigma_list.append(Sigma_t)
                 Sigma_chol_list.append(Sigma_chol_t)
-
+                
             z_new, log_lik_g, P_T = self.kalman_filter_smoother(
                 y_tilde_list, H_list, Sigma_list, state_space
             )
@@ -771,7 +782,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
             # log-ratio : log p(Y | Z^(m)) - log g(Y_tilde | Z^(m))
             log_p_Y_given_Z = 0.0
             log_g_Ytilde_given_Z = 0.0
-
+            
             for t, w in enumerate(weeks_data):
                 K_t = len(w["home_goals"])
                 H_t = H_list[t]
@@ -783,7 +794,6 @@ class DynamicBivariatePoisson(BaseFootballModel):
                 log_g_Ytilde_given_Z += -0.5 * (
                     resid @ np.linalg.solve(Sigma_list[t], resid)
                 )
-
                 # Exact Bivariate Poisson log-density log p(y_t | z_t^(m))
                 for m_idx in range(K_t):
                     lx = np.exp(theta_t[2 * m_idx])
@@ -795,7 +805,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
                         1e-300,
                     )
                     log_p_Y_given_Z += np.log(p_val)
-
+                    
             log_weights[m] = log_p_Y_given_Z - log_g_Ytilde_given_Z
 
         # Final estimator via log-sum-exp to avoid underflow
@@ -865,7 +875,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
         return weeks_data
 
     # TODO: Add kappa parameter for moral dynamic impact on coefficients
-    def fit(self,df : pd.DataFrame, n_simulations_is: int = 20):
+    def fit(self,df : pd.DataFrame, n_simulations_is: int = 20, **kwargs: Any):
         """
         Estimate hyper-parameters by Simulated Maximum Likelihood (BFGS + IS) and fit the best trajectory.
         
@@ -907,7 +917,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
             phi_b = expit(np.clip(psi_raw[3], -10.0, 10.0))
             sig_a = np.exp(np.clip(psi_raw[4], -8.0, 1.0))
             sig_b = np.exp(np.clip(psi_raw[5], -8.0, 1.0))
-
+    
             ss = self.init_state_space(
                 n_teams=self.n_teams,
                 phi_alpha=phi_a,
@@ -976,15 +986,17 @@ class DynamicBivariatePoisson(BaseFootballModel):
         self.ss_opt = ss_opt
         return 0
 
-    def predict(self, home_team, away_team):
+    def predict(self, home_team, away_team,**kwargs: Any) -> dict[str,int]:
         """
         Predict a score for a game between home_team and away_team using trivariate reduction
         """
-        # Get the coefficients for home and away teams
+        # Get last week coefficients for home and away teams
         alpha_h = self.alpha.get(home_team, 0)[-1]
         beta_h = self.beta.get(home_team, 0)[-1]
         alpha_a = self.alpha.get(away_team, 0)[-1]
         beta_a = self.beta.get(away_team, 0)[-1]
+        
+        #Update 
         
         # Compute lambdas for both teams and correlation
         lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
@@ -1004,7 +1016,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
         away_team: away_goals
     }
     
-    def predict_proba(self, home_team, away_team):
+    def predict_proba(self, home_team, away_team,**kwargs: Any) -> dict[str,float]:
         """
         Predict the probability of the exact scores for a match between home_team and away_team
         """
@@ -1030,7 +1042,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
         empirical_results = dict(sorted(score_prob.items(), key=lambda x: x[1], reverse=True))
         return empirical_results
     
-    def predict_result(self, home_team, away_team):
+    def predict_result(self, home_team, away_team,**kwargs: Any) -> dict[str,float]:
 
         """
         Predict the probability of each outcome for a match between home_team and away_team.
@@ -1057,7 +1069,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
             away_team: round(prob_away, 3)
         }
 
-    def predict_season(self, season : pd.DataFrame):
+    def predict_season(self, season : pd.DataFrame,**kwargs: Any) -> tuple[pd.DataFrame,pd.DataFrame]:
         """
         Predict the ranking for the given season dynamically.
         """
@@ -1108,11 +1120,13 @@ class DynamicBivariatePoisson(BaseFootballModel):
             z1 = np.random.poisson(lambda_x)
             z2 = np.random.poisson(lambda_y)
             z3 = np.random.poisson(gamma, size=n_matches)
+            hg = z1 + z3
+            ag = z2 + z3
             
             # Simulation
             df_week_sim = df_week.copy()
-            df_week_sim["home_goals"] = z1 + z3
-            df_week_sim["away_goals"] = z2 + z3
+            df_week_sim["home_goals"] = hg
+            df_week_sim["away_goals"] = ag
             df_week_sim["played"] = True
             
             # Add the simulated week in a list to merge later with the played matches
@@ -1128,7 +1142,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
         
         return standings, season_sim, alpha_series, beta_series
     
-    def predict_season_proba(self, season : pd.DataFrame, n_simu = 100, stats: bool= True):
+    def predict_season_proba(self, season : pd.DataFrame, n_simu = 100, **kwargs: Any) -> tuple[pd.DataFrame,pd.DataFrame]:
         """
         Predict the ranking probabilities over multiple simulated seasons by simulating them dynamically
         """
@@ -1152,26 +1166,25 @@ class DynamicBivariatePoisson(BaseFootballModel):
         )
         
         # Compute general statistics
-        if stats:
-            # Rank probability matrix
-            rank_probs = (rank_counts / n_simu * 100).round(1)
-            # Title probability
-            title_prob = rank_probs[1]
+        # Rank probability matrix
+        rank_probs = (rank_counts / n_simu * 100).round(1)
+        # Title probability
+        title_prob = rank_probs[1]
 
-            # UCL qualification probability
-            top_4_cols = [c for c in [1, 2, 3, 4] if c in rank_probs.columns]
-            top_4_prob = rank_probs[top_4_cols].sum(axis=1)
+        # UCL qualification probability
+        top_4_cols = [c for c in [1, 2, 3, 4] if c in rank_probs.columns]
+        top_4_prob = rank_probs[top_4_cols].sum(axis=1)
 
-            # Direct relegation probability
-            relegation_cols = [c for c in [17, 18] if c in rank_probs.columns]
-            relegation_prob = rank_probs[relegation_cols].sum(axis=1)
+        # Direct relegation probability
+        relegation_cols = [c for c in [17, 18] if c in rank_probs.columns]
+        relegation_prob = rank_probs[relegation_cols].sum(axis=1)
 
-            # Recap
-            season_recap = pd.DataFrame({
-                "Title (%)": title_prob,
-                "Top 4 (%)": top_4_prob,
-                "Relegation (%)": relegation_prob
-            }).sort_values(by="Title (%)", ascending=False)
-            print(season_recap)
+        # Recap
+        season_recap = pd.DataFrame({
+            "Title (%)": title_prob,
+            "Top 4 (%)": top_4_prob,
+            "Relegation (%)": relegation_prob
+        }).sort_values(by="Title (%)", ascending=False)
+        
             
-        return rank_counts
+        return rank_counts, season_recap

@@ -129,38 +129,3 @@ def preprocess_data(files: list[str],cols_to_keep: list[str] = ["Date","HomeTeam
     df_train = df_all[df_all["played"]].copy()
     
     return df_train, df_test
-    
-    
-    
-    # Load and clean all data files
-    for file_path in files:
-        
-        df = load_and_clean_data(file_path)
-        #Clean team names
-        if clean_names:
-                mapping = clean_team_names(df)
-                df["home"]= df["home"].replace(mapping)
-                df["away"]= df["away"].replace(mapping)
-                
-        # If at list one match is not played than its the current season
-        if not df["played"].all():  
-            df_test = df.copy()
-            # We add the played match of the current season in the train set
-            train_list.append(df[df["played"]].copy())
-        else:
-            #If the season is over, we had all matches
-            train_list.append(df)
-            
-    # Concatenate data files in a single Dataframe with season information
-    seasons = range(len(df_train))
-    df_train = pd.concat(train_list, keys=seasons, names = ["season", "match_index"],ignore_index=True)
-    # Add a week temporality index
-    df_train['t'] = df_concatenated.groupby(['season', 'week'], sort=False).ngroup() + 1
-    #
-        
-    df_concatenated["date"] = pd.to_datetime(df_concatenated["date"], dayfirst=True)
-    # Separate train data and test data 
-    # Write outuput file
-    output_path = f"data/{output_file}"
-    df_concatenated.to_csv(output_path)
-    return df_concatenated

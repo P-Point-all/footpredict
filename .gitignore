@@ -8,7 +8,5 @@ wheels/
 
 # Virtual environments
 .venv
-# Data files
-.csv
 # Fondation article
 model_foot.pdf

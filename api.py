@@ -247,10 +247,12 @@ def simulate_single_season(payload : SingleSeasonSimulationRequest):
     model = get_session_model(payload.session_id,payload.model_type)
     df_test = session_data["df_test"]
     # Simulate season
+    res_sim = model.predict_season(df_test)
+    standings = res_sim["standings"]
+    season_sim = res_sim["season_sim"]
     if payload.model_type == "dynamic_bivariate":
-        standings, season_sim, alpha_list, beta_list = model.predict_season(df_test)
+        alpha_list, beta_list = res_sim["alpha_list"],res_sim["beta_list"]
     elif payload.model_type == "static_double":
-        standings, season_sim = model.predict_season(df_test)
         alpha_list = {t: [float(v)] for t, v in model.alpha.items()}
         beta_list = {t: [float(v)] for t, v in model.beta.items()}
         
@@ -279,10 +281,8 @@ def run_monte_carlo(task_id: str, session_id: str, model_type: ModelType, n_sims
     records = []
     for sim_id in range(n_sims):
         # Simulate season
-        if model_type == "dynamic_bivariate":
-            standings, _, _, _ = model.predict_season(df_test)
-        elif model_type == "static_double":
-            standings,_ = model.predict_season(df_test)
+        res_sim = model.predict_season(df_test)
+        standings = res_sim["standings"]
         # Store ranks
         sim_data = standings[['team', 'rank', 'points']].copy()
         sim_data['sim_id'] = sim_id

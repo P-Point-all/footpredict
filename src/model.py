@@ -365,7 +365,8 @@ class StaticDoublePoisson(BaseFootballModel):
         # Compute standings
         standings = self._compute_standings(season_sim)
         
-        return standings, season_sim
+        return {"standings": standings, 
+                "season_sim" : season_sim}
     
     def predict_season_proba(self, season : pd.DataFrame, n_simu = 100,**kwargs: Any) -> tuple[pd.DataFrame,pd.DataFrame]:
         """
@@ -376,7 +377,8 @@ class StaticDoublePoisson(BaseFootballModel):
         
         for sim_id in range (n_simu):
             #Simulate season
-            standings, _ = self.predict_season(season)
+            res_simu = self.predict_season(season)
+            standings = res_simu["standings"]
             # Store ranks
             sim_data = standings[['team', 'rank']].copy()
             sim_data['sim_id'] = sim_id
@@ -411,7 +413,8 @@ class StaticDoublePoisson(BaseFootballModel):
             "Relegation (%)": relegation_prob
         }).sort_values(by="Title (%)", ascending=False)
             
-        return rank_counts, season_recap
+        return {"rank_counts" : rank_counts, 
+                "season_recap" : season_recap}
 
 # Dynamic Bivariate Poisson model (cref S.Koopman & R. Lit)
 class DynamicBivariatePoisson(BaseFootballModel):
@@ -672,8 +675,6 @@ class DynamicBivariatePoisson(BaseFootballModel):
 
         return z_smooth, float(log_lik_g), P_filt[-1]
     
-
-
     def evaluate_is_log_likelihood(self,
         weeks_data: list[dict],
         delta: float,
@@ -873,8 +874,7 @@ class DynamicBivariatePoisson(BaseFootballModel):
                 }
             )
         return weeks_data
-
-    # TODO: Add kappa parameter for moral dynamic impact on coefficients
+    
     def fit(self,df : pd.DataFrame, n_simulations_is: int = 20, **kwargs: Any):
         """
         Estimate hyper-parameters by Simulated Maximum Likelihood (BFGS + IS) and fit the best trajectory.
@@ -1140,7 +1140,10 @@ class DynamicBivariatePoisson(BaseFootballModel):
         # Compute standings
         standings = self._compute_standings(season_sim)
         
-        return standings, season_sim, alpha_series, beta_series
+        return {"standings":standings, 
+                "season_sim": season_sim, 
+                "alpha_list" : alpha_series, 
+                "beta_list" : beta_series}
     
     def predict_season_proba(self, season : pd.DataFrame, n_simu = 100, **kwargs: Any) -> tuple[pd.DataFrame,pd.DataFrame]:
         """
@@ -1151,7 +1154,8 @@ class DynamicBivariatePoisson(BaseFootballModel):
         
         for sim_id in range (n_simu):
             #Simulate season
-            standings, _ , _ , _ = self.predict_season(season)
+            res_simu = self.predict_season(season)
+            standings = res_simu["standings"]
             # Store ranks
             sim_data = standings[['team', 'rank']].copy()
             sim_data['sim_id'] = sim_id
@@ -1187,4 +1191,5 @@ class DynamicBivariatePoisson(BaseFootballModel):
         }).sort_values(by="Title (%)", ascending=False)
         
             
-        return rank_counts, season_recap
+        return {"rank_counts" : rank_counts, 
+                        "season_recap" : season_recap}

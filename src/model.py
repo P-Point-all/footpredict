@@ -109,7 +109,11 @@ class BaseFootballModel(ABC):
     @abstractmethod
     def fit(self, df: pd.DataFrame, **kwargs: Any) -> Any:
         pass
-
+    
+    @abstractmethod
+    def predict(self, home_team: str, away_team: str, **kwargs: Any) -> dict[str, float]:
+        pass
+        
     @abstractmethod
     def predict_proba(self, home_team: str, away_team: str, **kwargs: Any) -> dict[str, float]:
         pass
@@ -986,22 +990,49 @@ class DynamicBivariatePoisson(BaseFootballModel):
         self.ss_opt = ss_opt
         return 0
 
-    def predict(self, home_team, away_team,**kwargs: Any) -> dict[str,int]:
+    def get_projected_lambdas(
+        self,
+        home_team: str,
+        away_team: str,
+        horizon_weeks: int = 1,
+    ) -> tuple[float, float, float]:
+        """Compute expected bivariate Poisson intensities h weeks ahead via AR(1) projection."""
+        if horizon_weeks < 1:
+            raise ValueError("horizon_weeks must be >= 1.")
+
+        alpha_h = float(self.alpha.get(home_team, [0.0])[-1])
+        beta_h = float(self.beta.get(home_team, [0.0])[-1])
+        alpha_a = float(self.alpha.get(away_team, [0.0])[-1])
+        beta_a = float(self.beta.get(away_team, [0.0])[-1])
+
+        delta = float(self.params["delta"])
+        gamma = float(self.params["gamma"])
+        phi_a = float(self.params["phi_alpha"])
+        phi_b = float(self.params["phi_beta"])
+        sig_a = float(self.params["sigma_alpha"])
+        sig_b = float(self.params["sigma_beta"])
+
+        # Cumulative AR(1) forecast variances at horizon h
+        var_a_h = (sig_a ** 2) * sum(phi_a ** (2 * j) for j in range(horizon_weeks))
+        var_b_h = (sig_b ** 2) * sum(phi_b ** (2 * j) for j in range(horizon_weeks))
+        var_correction = 0.5 * (var_a_h + var_b_h)
+
+        # Projected conditional means + log-normal variance adjustment
+        mu_home = delta + (phi_a ** horizon_weeks) * alpha_h - (phi_b ** horizon_weeks) * beta_a
+        mu_away = (phi_a ** horizon_weeks) * alpha_a - (phi_b ** horizon_weeks) * beta_h
+
+        lambda_home = float(np.exp(mu_home + var_correction))
+        lambda_away = float(np.exp(mu_away + var_correction))
+        lambda_corr = float(max(0.0, gamma))
+
+        return lambda_home, lambda_away, lambda_corr
+    
+    def predict(self, home_team, away_team, horizon_weeks: int = 1,**kwargs: Any) -> dict[str,int]:
         """
-        Predict a score for a game between home_team and away_team using trivariate reduction
+        Predict a score for a game between home_team and away_team in h week using the AR(1) state transition and trivariate reduction
         """
-        # Get last week coefficients for home and away teams
-        alpha_h = self.alpha.get(home_team, 0)[-1]
-        beta_h = self.beta.get(home_team, 0)[-1]
-        alpha_a = self.alpha.get(away_team, 0)[-1]
-        beta_a = self.beta.get(away_team, 0)[-1]
-        
-        #Update 
-        
-        # Compute lambdas for both teams and correlation
-        lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
-        lambda_away = np.exp(alpha_a - beta_h)
-        lambda_corr = self.params["gamma"]
+        # Project lambdas over the horizon weeks
+        lambda_home, lambda_away, lambda_corr = self.get_projected_lambdas(home_team,away_team,horizon_weeks)
         
         #Simulate the scored goals
         home_goals = np.random.poisson(lambda_home,1)[0] #Z1
@@ -1016,19 +1047,12 @@ class DynamicBivariatePoisson(BaseFootballModel):
         away_team: away_goals
     }
     
-    def predict_proba(self, home_team, away_team,**kwargs: Any) -> dict[str,float]:
+    def predict_proba(self, home_team, away_team, horizon_weeks: int = 1,**kwargs: Any) -> dict[str,float]:
         """
         Predict the probability of the exact scores for a match between home_team and away_team
         """
-        # Get the coefficients for home and away teams
-        alpha_h = self.alpha.get(home_team, 0)[-1]
-        beta_h = self.beta.get(home_team, 0)[-1]
-        alpha_a = self.alpha.get(away_team, 0)[-1]
-        beta_a = self.beta.get(away_team, 0)[-1]
-        
-        # Compute lambdas for both teams
-        lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
-        lambda_away = np.exp(alpha_a - beta_h)
+       # Project lambdas over the horizon weeks
+        lambda_home, lambda_away, lambda_corr = self.get_projected_lambdas(home_team,away_team,horizon_weeks)
         
         # Possible home and away goals
         possible_goals = np.arange(0, 11)
@@ -1042,22 +1066,15 @@ class DynamicBivariatePoisson(BaseFootballModel):
         empirical_results = dict(sorted(score_prob.items(), key=lambda x: x[1], reverse=True))
         return empirical_results
     
-    def predict_result(self, home_team, away_team,**kwargs: Any) -> dict[str,float]:
+    def predict_result(self, home_team, away_team, horizon_weeks: int = 1 ,**kwargs: Any) -> dict[str,float]:
 
         """
         Predict the probability of each outcome for a match between home_team and away_team.
         This method is exactly the same as the StaticDoublePoissonModel as for simulating Bivariate Poisson, we use trivariate reduction but the outcome is not impacted by 
         the correlation random variable, if we remove it, we get exactly the same outcome (Victory/Draw/Lose for home team) and only 2 independent Poisson rv.
         """
-        # Get the coefficients for home and away teams
-        alpha_h = self.alpha.get(home_team, 0)[-1]
-        beta_h = self.beta.get(home_team, 0)[-1]
-        alpha_a = self.alpha.get(away_team, 0)[-1]
-        beta_a = self.beta.get(away_team, 0)[-1]
-        
-        # Compute lambdas for both teams
-        lambda_home = np.exp(self.home_advantage + alpha_h - beta_a)
-        lambda_away = np.exp(alpha_a - beta_h)
+        # Project lambdas over the horizon weeks
+        lambda_home, lambda_away, lambda_corr = self.get_projected_lambdas(home_team,away_team,horizon_weeks)
         
         #Simulate the probability of the outcomes using Skellam distribution
         prob_draw = stats.skellam.pmf(0, lambda_home, lambda_away)
@@ -1076,18 +1093,21 @@ class DynamicBivariatePoisson(BaseFootballModel):
         #Split the season
         played, left = self._split_matches(season)
         left = left.copy()
+        played = played.copy()
         
-        # Group the left matches by week
+        # Group the played and left matches by week
+        weeks_groups_played = list(played.groupby("t", sort=True))
         weeks_groups = list(left.groupby("t", sort=True))
-        total_weeks = len(weeks_groups)
+        total_weeks = len(weeks_groups_played) + len(weeks_groups)
+        
         simulated_weeks = []
         
-        # Get team coefficients time series
-        alpha_series = self.alpha
-        beta_series = self.beta
+        # Get team coefficients time series of the season
+        alpha_series = np.array([self.alpha[team][-total_weeks] for team in self.teams], dtype=np.float64)
+        beta_series = np.array([self.beta[team][-total_weeks] for team in self.teams], dtype=np.float64)
         # Get last team coefficients
-        alpha_curr = np.array([self.alpha[team][-1] for team in self.teams], dtype=np.float64)
-        beta_curr = np.array([self.beta[team][-1] for team in self.teams], dtype=np.float64)
+        alpha_curr = alpha_series[:,-1]
+        beta_curr =  beta_series[:,-1]
         
         # Get model params
         delta = self.params["delta"]

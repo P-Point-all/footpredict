@@ -1097,14 +1097,20 @@ class DynamicBivariatePoisson(BaseFootballModel):
         
         # Group the played and left matches by week
         weeks_groups_played = list(played.groupby("t", sort=True))
+        total_weeks_played = len(weeks_groups_played) 
         weeks_groups = list(left.groupby("t", sort=True))
-        total_weeks = len(weeks_groups_played) + len(weeks_groups)
+        
         
         simulated_weeks = []
         
         # Get team coefficients time series of the season
-        alpha_series = np.array([self.alpha[team][-total_weeks] for team in self.teams], dtype=np.float64)
-        beta_series = np.array([self.beta[team][-total_weeks] for team in self.teams], dtype=np.float64)
+        if total_weeks_played > 0:
+            alpha_series = np.array([self.alpha[team][-total_weeks_played:] for team in self.teams], dtype=np.float64)
+            beta_series = np.array([self.beta[team][-total_weeks_played:] for team in self.teams], dtype=np.float64)
+        else: 
+            alpha_series = np.empty((self.n_teams, 0), dtype=np.float64)
+            beta_series = np.empty((self.n_teams, 0), dtype=np.float64)
+        
         # Get last team coefficients
         alpha_curr = alpha_series[:,-1]
         beta_curr =  beta_series[:,-1]
@@ -1117,15 +1123,21 @@ class DynamicBivariatePoisson(BaseFootballModel):
         sig_a = self.params["sigma_alpha"]
         sig_b = self.params["sigma_beta"]
         
+        alpha_traj= [alpha_series[:, idx].copy() for idx in range(alpha_series.shape[1])]
+        beta_traj = [beta_series[:, idx].copy() for idx in range(beta_series.shape[1])]
+        
         for i, (t_week, df_week) in enumerate(weeks_groups):
             # Update alpha and beta coefficient for the new week before simulating it
             alpha_curr = phi_a * alpha_curr + np.random.normal(0, sig_a)
             beta_curr = phi_b * beta_curr + np.random.normal(0,sig_b)
+            # Add in trajectory
+            alpha_traj.append(alpha_curr.copy())
+            beta_traj.append(beta_curr.copy())
             
             # Add new coeff values in the time series
             for idx, team in enumerate(self.teams):
-                alpha_series[team] = np.append(alpha_series[team], float(alpha_curr[idx]))
-                beta_series[team] = np.append(beta_series[team], float(beta_curr[idx]))
+                alpha_series = np.column_stack([alpha_series, alpha_curr])
+                beta_series = np.column_stack([beta_series, beta_curr])
 
             # Team indices for the week
             h_idx = df_week["home_team"].map(self.team_to_idx).to_numpy()
@@ -1160,10 +1172,14 @@ class DynamicBivariatePoisson(BaseFootballModel):
         # Compute standings
         standings = self._compute_standings(season_sim)
         
+        # Reconstruct series
+        alpha_series = np.column_stack(alpha_traj)
+        beta_series = np.column_stack(beta_traj)
+        
         return {"standings":standings, 
                 "season_sim": season_sim, 
-                "alpha_list" : alpha_series, 
-                "beta_list" : beta_series}
+                "alpha_list" : {team: alpha_series[idx].tolist() for idx, team in enumerate(self.teams)}, 
+                "beta_list" : {team: beta_series[idx].tolist() for idx, team in enumerate(self.teams)}}
     
     def predict_season_proba(self, season : pd.DataFrame, n_simu = 100, **kwargs: Any) -> tuple[pd.DataFrame,pd.DataFrame]:
         """

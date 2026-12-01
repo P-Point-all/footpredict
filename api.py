@@ -85,6 +85,7 @@ class MatchPredictionRequest(BaseModel):
     model_type: ModelType
     home_team: str
     away_team: str
+    horizon_weeks: int = Field(default=1, ge=1, le=38)
     top_k_scores: int = Field(
         default=5,
         ge=1,
@@ -223,12 +224,12 @@ def predict_match(payload: MatchPredictionRequest):
     session_data = get_session_state(payload.session_id)
     model = get_session_model(payload.session_id, payload.model_type)
     # Simple simulation
-    res_sim = model.predict(payload.home_team, payload.away_team)
+    res_sim = model.predict(payload.home_team, payload.away_team, payload.horizon_weeks)
     sim_string = f"{res_sim[payload.home_team]}-{res_sim[payload.away_team]}"
     # Proba simulation
-    res_prob = model.predict_result(payload.home_team, payload.away_team)
+    res_prob = model.predict_result(payload.home_team, payload.away_team, payload.horizon_weeks)
     # Multi-simulation
-    res_score = model.predict_proba(payload.home_team, payload.away_team)
+    res_score = model.predict_proba(payload.home_team, payload.away_team, payload.horizon_weeks)
     
     return MatchPredictionResponse(
         session_id=payload.session_id,

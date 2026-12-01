@@ -27,6 +27,9 @@ if "train_model_selector" not in st.session_state:
 # Apply pending model switch BEFORE the selectbox widget is instantiated
 if "pending_active_model" in st.session_state:
     st.session_state.active_model = st.session_state.pop("pending_active_model")
+# Initialize a per-model dictionary in session_state
+if "trained_params" not in st.session_state:
+    st.session_state["trained_params"] = {}
     
 @st.cache_data(show_spinner=False)
 def fetch_teams_cached(session_id: str, model_type: str) -> list[str] | None:
@@ -135,11 +138,47 @@ with tab_data:
                         if res.status_code == 200:
                             if selected_train_model not in st.session_state.trained_models:
                                 st.session_state.trained_models.append(selected_train_model)
+                            train_data = res.json()
+                            st.session_state["trained_params"][selected_train_model] = train_data.get("params", {})
                             st.session_state.pending_active_model = selected_train_model
                             st.session_state.multi_sim_results = None
                             st.toast(f"{MODEL_OPTIONS[train_model_type]} trained!", icon="✅")
                             st.rerun()
+                            
+            # 2. Display estimated hyperparameters/parameters once available in session_state:
+            current_params = st.session_state["trained_params"].get(active_model)
+            if current_params:
+                st.subheader("Estimated Model Parameters")
 
+                # Human-readable labels & tooltips for each parameter
+                param_meta = {
+                    "delta": ("Home Advantage (δ)", "Log-scale boost applied to home team scoring rate."),
+                    "gamma": ("Goal Correlation (γ / λ₃)", "Shared bivariate Poisson intensity capturing match draw/goal correlation."),
+                    "phi_alpha": ("Attack Persistence (φα)", "AR(1) persistence of team attacking strength across matchweeks."),
+                    "phi_beta": ("Defense Persistence (φβ)", "AR(1) persistence of team defensive strength across matchweeks."),
+                    "sigma_alpha": ("Attack Innovation Std (σα)", "Weekly random walk volatility of attacking strength."),
+                    "sigma_beta": ("Defense Innovation Std (σβ)", "Weekly random walk volatility of defensive strength."),
+                    "k_alpha": ("Attack Score Sensitivity (Kα)", "Score-driven update weight for attacking strength."),
+                    "k_beta": ("Defense Score Sensitivity (Kβ)", "Score-driven update weight for defensive strength."),
+                }
+
+                # Filter only parameters present in the current model
+                available_keys = [k for k in param_meta if k in current_params]
+                # Include any extra parameter not listed in param_meta
+                extra_keys = [k for k in current_params if k not in param_meta]
+                all_keys = available_keys + extra_keys
+
+                # Display cleanly in rows of up to 3 metric cards
+                cols_per_row = 3
+                for i in range(0, len(all_keys), cols_per_row):
+                    row_keys = all_keys[i : i + cols_per_row]
+                    cols = st.columns(len(row_keys))
+                    for col, key in zip(cols, row_keys):
+                        label, help_text = param_meta.get(key, (key, None))
+                        val = current_params[key]
+                        col.metric(label=label, value=f"{val:.5f}", help=help_text)
+            else:
+                st.info("Train the currently selected model to view its estimated parameters.")
 # ==========================================
 # ONGLET 2 : MATCH SIMULATION
 # ==========================================
@@ -154,6 +193,9 @@ with tab_match:
         col1, col2 = st.columns(2)
         home_team = col1.selectbox("Home Team", teams, key="home")
         away_team = col2.selectbox("Away Team", teams, key="away")
+        
+        if active_model == "dynamic_bivariate":
+            horizon_weeks = st.slider("Forecast horizon (weeks ahead)", min_value=1, max_value=15, value=1)
         
         if home_team == away_team:
             st.error("Players can't play against themselves")
@@ -171,7 +213,7 @@ with tab_match:
             
             with st.spinner("Simulating match..."):
                 # 2. Prediction
-                match_payload ={"session_id": st.session_state.session_id,"model_type": active_model,"home_team": home_team,"away_team": away_team,"top_k_scores": 5}
+                match_payload ={"session_id": st.session_state.session_id,"model_type": active_model,"home_team": home_team,"away_team": away_team, "horizon_weeks": horizon_weeks ,"top_k_scores": 5}
                 res = requests.post(f"{API_URL}/predict/match",json = match_payload).json()
             
             st.markdown(f"<h1 style='text-align: center; color: #1f77b4;'>Simulated score : {res['single_sim']}</h1>", unsafe_allow_html=True)

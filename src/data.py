@@ -128,4 +128,4 @@ def preprocess_data(files: list[str],cols_to_keep: list[str] = ["Date","HomeTeam
     # Train : All the played matches
     df_train = df_all[df_all["played"]].copy()
     
-    return df_train, df_test
+    return df_train, df_test.reset_index()

@@ -15,14 +15,14 @@ class BaseFootballModel(ABC):
     Need to specify the training DataFrame at instantiation to be able to use the dynamic prediction of a season
     """
     
-    def __init__(self, df_train: pd.DataFrame = None):
+    def __init__(self):
         self.teams = []
         self.team_to_idx = {}
         self.idx_to_team = {}
         self.n_teams = 0
         self.alpha: dict[str, Any] = {}
         self.beta: dict[str, Any] = {}
-        self.df_train = df_train
+        self.df_train = None
     
     def _fit_team_indices(self, df: pd.DataFrame):
         """Identify unique team names and generate index mapping. Usefull to manipulate matrices instead of DataFrames
@@ -191,7 +191,15 @@ class StaticDoublePoisson(BaseFootballModel):
 
         return X, Y
     
-    def _negative_log_likelihood(self,params, X, Y):
+    def _compute_time_weights(self, df: pd.DataFrame, week_col: str = "t") -> np.ndarray:
+        """Compute exponential time-decay weights w_i = exp(-xi * (T - t_i))."""
+        if self.params["xi"] == 0.0 or week_col not in df.columns:
+            return np.ones(len(df), dtype=float)
+        t_vals = df[week_col].to_numpy(dtype=float)
+        t_max = np.max(t_vals)
+        return np.exp(-self.params["xi"] * (t_max - t_vals))
+    
+    def _negative_log_likelihood(self,params, X, Y, weights):
         """
         Compute Negative Log-Likelihood for a Poisson distribution
         """
@@ -200,11 +208,11 @@ class StaticDoublePoisson(BaseFootballModel):
         #Avoid overflow problems
         log_lambdas = np.clip(log_lambdas, a_min=-20, a_max=20)
         lambdas = np.exp(log_lambdas)
-        nll = np.sum(lambdas - Y * log_lambdas)
+        nll = np.sum(weights*(lambdas - Y * log_lambdas))
         
         return nll
 
-    def fit(self, df: pd.DataFrame, **kwargs: Any):
+    def fit(self, df: pd.DataFrame, xi: float = 0.0, **kwargs: Any):
         """
         Parameter Estimation of the model by minimizing the NLL
         """
@@ -215,7 +223,10 @@ class StaticDoublePoisson(BaseFootballModel):
             df = self.df_train
         elif self.df_train is None:
             self.df_train = df
-            
+        
+        # Store the weight decay coefficient
+        self.params = {"xi": xi}
+        
         # Prepare matrices
         X, Y = self.prepare_design_matrix(self.df_train)
 
@@ -225,11 +236,15 @@ class StaticDoublePoisson(BaseFootballModel):
         # Add constraint on coefficients to avoid the problem of ranking
         constraints = [{'type': 'eq', 'fun': lambda x: np.sum(x[1:1 + self.n_teams])}]
         
+        # Compute time weights then repeat them for each observation (2 per match)
+        time_weights = self._compute_time_weights(self.df_train)
+        weights_2n = np.repeat(time_weights, 2)
+        
         # Optimizing with SLSQP (ideal for eq constraints)
         result = minimize(
             self._negative_log_likelihood,
             x0=initial_guess,
-            args=(X, Y),
+            args=(X, Y, weights_2n),
             method='SLSQP',
             constraints=constraints,
             options={'disp': False, 'maxiter': 1000}
@@ -240,7 +255,7 @@ class StaticDoublePoisson(BaseFootballModel):
             opt_coeff = result.x
             
             # Storing home advantage
-            self.params = {"delta": float(opt_coeff[0])}
+            self.params["delta"] = float(opt_coeff[0])
             
             # Storing offensive and defensive coefficients in dictionnary with team names as key using mapping
             self.alpha = {team: float(opt_coeff[1 + i]) for i, team in self.idx_to_team.items()}

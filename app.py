@@ -118,6 +118,12 @@ with tab_data:
             selected_train_model: str = st.session_state.train_model_selector
             # Importance sampling iterations 
             n_is_sims = 100
+            # Weight decay coefficient
+            xi = 0
+            # Slider for Weight decay for Double Poisson
+            if selected_train_model == "static_double":
+                xi = st.slider("Weight decay coefficient", min_value=0.0, max_value=0.1, value=0.01, step=0.01,key= "xi_slider",help="Higher values increase regularization strength.")
+            
             # Slider for IS iterations and Warning for Bivariate model
             if selected_train_model == "dynamic_bivariate":
                 n_is_sims = st.slider("Number of Importance Sampling iterations", min_value=10, max_value=1000, value=100, step=10,key= "n_is_sims_slider",help="More draws increase hyper-parameter accuracy but lengthen training time.")
@@ -130,7 +136,7 @@ with tab_data:
                 if res_prep.status_code != 200:
                     st.error(f"Preprocessing failed: {res_prep.text}")
                 else:
-                    payload_train = {"session_id": st.session_state.session_id, "model_type": selected_train_model, "n_is_sim": n_is_sims}
+                    payload_train = {"session_id": st.session_state.session_id, "model_type": selected_train_model, "n_is_sim": n_is_sims, "xi": xi}
                 
                     with st.spinner(f"Training {MODEL_OPTIONS[train_model_type]} in progress..."):
                         # Request training route
@@ -153,6 +159,7 @@ with tab_data:
                 # Human-readable labels & tooltips for each parameter
                 param_meta = {
                     "delta": ("Home Advantage (δ)", "Log-scale boost applied to home team scoring rate."),
+                    "xi": ("Weight Decay (ξ)", "Regularization strength for Double Poisson model."),
                     "gamma": ("Goal Correlation (γ / λ₃)", "Shared bivariate Poisson intensity capturing match draw/goal correlation."),
                     "phi_alpha": ("Attack Persistence (φα)", "AR(1) persistence of team attacking strength across matchweeks."),
                     "phi_beta": ("Defense Persistence (φβ)", "AR(1) persistence of team defensive strength across matchweeks."),
@@ -193,6 +200,8 @@ with tab_match:
         col1, col2 = st.columns(2)
         home_team = col1.selectbox("Home Team", teams, key="home")
         away_team = col2.selectbox("Away Team", teams, key="away")
+        
+        horizon_weeks = 1  # Default value for static_double
         
         if active_model == "dynamic_bivariate":
             horizon_weeks = st.slider("Forecast horizon (weeks ahead)", min_value=1, max_value=15, value=1)

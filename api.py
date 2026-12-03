@@ -71,6 +71,12 @@ class TrainRequest(BaseModel):
         le=1000,
         description="Number of Importance Sampling draws (used only by dynamic_bivariate).",
     )
+    xi: float = Field(
+            default=0.01,
+            ge=0.0,
+            le=0.1,
+            description="Weight decay coefficient (used only by Double Poisson).",
+        )
 
 class TrainResponse(BaseModel):
     session_id: str
@@ -201,7 +207,7 @@ def train_model(payload: TrainRequest):
     model_instance = model_cls()
     
     # Polymorphic fit call
-    model_instance.fit(df_train, n_simulations_is=payload.n_is_sim)
+    model_instance.fit(df_train, n_simulations_is=payload.n_is_sim, xi=payload.xi)
     # Store model instance in a model dictionnary to allow fitting differents models architectures with same data
     session_data["models"][payload.model_type] = model_instance
     
@@ -224,12 +230,12 @@ def predict_match(payload: MatchPredictionRequest):
     session_data = get_session_state(payload.session_id)
     model = get_session_model(payload.session_id, payload.model_type)
     # Simple simulation
-    res_sim = model.predict(payload.home_team, payload.away_team, payload.horizon_weeks)
+    res_sim = model.predict(payload.home_team, payload.away_team, horizon_weeks=payload.horizon_weeks)
     sim_string = f"{res_sim[payload.home_team]}-{res_sim[payload.away_team]}"
     # Proba simulation
-    res_prob = model.predict_result(payload.home_team, payload.away_team, payload.horizon_weeks)
+    res_prob = model.predict_result(payload.home_team, payload.away_team, horizon_weeks=payload.horizon_weeks)
     # Multi-simulation
-    res_score = model.predict_proba(payload.home_team, payload.away_team, payload.horizon_weeks)
+    res_score = model.predict_proba(payload.home_team, payload.away_team, horizon_weeks=payload.horizon_weeks)
     
     return MatchPredictionResponse(
         session_id=payload.session_id,

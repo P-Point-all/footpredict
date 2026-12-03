@@ -253,6 +253,8 @@ def simulate_single_season(payload : SingleSeasonSimulationRequest):
     session_data = get_session_state(payload.session_id)
     model = get_session_model(payload.session_id,payload.model_type)
     df_test = session_data["df_test"]
+    originally_played = df_test["played"].to_numpy(dtype=bool)
+    
     # Simulate season
     res_sim = model.predict_season(df_test)
     standings = res_sim["standings"]
@@ -263,8 +265,11 @@ def simulate_single_season(payload : SingleSeasonSimulationRequest):
         alpha_list = {t: [float(v)] for t, v in model.alpha.items()}
         beta_list = {t: [float(v)] for t, v in model.beta.items()}
         
+    sim_matches_df = season_sim.copy()
+    sim_matches_df["is_simulated"] = ~originally_played
+    
     standings_clean = json.loads(standings.to_json(orient="records"))
-    season_sim_clean = json.loads(season_sim.to_json(orient="records"))
+    season_sim_clean = sim_matches_df.where(pd.notnull(sim_matches_df), None).to_dict(orient="records")
 
     return SingleSeasonSimulationResponse(
         session_id= payload.session_id,

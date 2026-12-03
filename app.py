@@ -10,7 +10,7 @@ API_URL = "http://localhost:8000/api/v1"
 
 MODEL_OPTIONS = {
     "dynamic_bivariate": "Dynamic Bivariate Poisson (Koopman & Lit)",
-    "static_double": "Static Double Poisson (Maher)",
+    "static_double": "Static Double Poisson (Dixon & Coles)",
 }
 
 st.set_page_config(page_title="FootPredict", page_icon="⚽", layout="wide")
@@ -261,16 +261,99 @@ with tab_saison:
             if st.button("Launch simulation", type="primary"):
                 with st.spinner("Simulation of remaining matches..."):
                     payload_single = {"session_id": st.session_state.session_id, "model_type": active_model}
-                    res = requests.post(f"{API_URL}/simulate/season/single", json = payload_single).json()
-                    df_standings = pd.DataFrame(res["standings"])
-                    n_teams = len(df_standings)
-                    styled_table = (
-                        df_standings.style
-                        .apply(highlight_standing_rows, n_teams=n_teams, axis=1)
-                        .format({"points": "{:.0f}", "gd": "{:+d}", "gf": "{:.0f}", "ga": "{:.0f}"}, na_rep="-")
-                    )
-                    st.dataframe(styled_table, use_container_width=True, hide_index=True)
+                    res = requests.post(f"{API_URL}/simulate/season/single", json = payload_single)
+                    if res.status_code == 200:
+                        sim_data = res.json()
+                        st.session_state["single_season_sim"] = sim_data
+                        st.session_state["selected_matchweek"] = 1 # Default matchweek
+                    else:
+                        st.error(f"Simulation failed ({res.status_code}): {res.text}")    
                     
+            if "single_season_sim" in st.session_state and st.session_state["single_season_sim"]:
+                # Restrieve simulation results
+                sim_data = st.session_state["single_season_sim"]
+                df_matches = pd.DataFrame(sim_data.get("season_sim", []))    
+                df_standings = pd.DataFrame(sim_data.get("standings", []))
+                
+                # Final standings display
+                n_teams = len(df_standings)
+                styled_table = (
+                    df_standings.style
+                    .apply(highlight_standing_rows, n_teams=n_teams, axis=1)
+                    .format({"points": "{:.0f}", "gd": "{:+d}", "gf": "{:.0f}", "ga": "{:.0f}"}, na_rep="-")
+                )
+                st.subheader("Simulated Final Standings")
+                st.dataframe(styled_table, use_container_width=True, hide_index=True)
+                
+                if not df_matches.empty and "t" in df_matches.columns:
+                    st.divider()
+                    st.subheader("Matchweek Results Explorer")
+
+                    # Create a 1-based display matchweek number (1 to 34/38) mapped to internal index `t`
+                    unique_t = sorted(df_matches["t"].unique().tolist())
+                    t_to_mw = {t_val: idx + 1 for idx, t_val in enumerate(unique_t)}
+                    mw_to_t = {idx + 1: t_val for idx, t_val in enumerate(unique_t)}
+                    matchweeks = list(mw_to_t.keys())
+
+                    # Ensure session state holds a valid matchweek number (1-based)
+                    if "selected_mw_num" not in st.session_state or st.session_state["selected_mw_num"] not in matchweeks:
+                        sim_rows = df_matches[df_matches.get("is_simulated", False) == True]
+                        first_sim_t = int(sim_rows["t"].min()) if not sim_rows.empty else unique_t[0]
+                        st.session_state["selected_mw_num"] = t_to_mw[first_sim_t]
+
+                    # Navigation bar: [Previous button] [Slider] [Next button]
+                    col_prev, col_slider, col_next = st.columns([1, 6, 1], vertical_alignment="bottom")
+
+                    with col_prev:
+                        if st.button("◀ Prev", use_container_width=True, disabled=(st.session_state["selected_mw_num"] <= matchweeks[0])):
+                            st.session_state["selected_mw_num"] -= 1
+                            st.rerun()
+
+                    with col_next:
+                        if st.button("Next ▶", use_container_width=True, disabled=(st.session_state["selected_mw_num"] >= matchweeks[-1])):
+                            st.session_state["selected_mw_num"] += 1
+                            st.rerun()
+
+                    with col_slider:
+                        selected_mw = st.select_slider(
+                            "Select Matchweek",
+                            options=matchweeks,
+                            key="selected_mw_num",
+                            format_func=lambda mw: f"Matchweek {mw}",
+                        )
+                        
+                    # Filter fixtures for the selected matchweek
+                    current_t = mw_to_t[selected_mw]
+                    week_matches = df_matches[df_matches["t"] == current_t].copy()
+
+                    # Badge indicating whether this matchweek was actually played or simulated
+                    is_sim_week = bool(week_matches.get("is_simulated", pd.Series([True])).any())
+                    status_badge = "🎲 Simulated Matchweek" if is_sim_week else "✅ Actual Played Matchweek"
+                    st.caption(f"**Matchweek {selected_mw}** — {status_badge}")
+
+                    # Format clean scoreboard table
+                    display_df = pd.DataFrame({
+                        "Home Team": week_matches["home_team"],
+                        "Score": week_matches.apply(
+                            lambda r: f"{int(r['home_goals'])} - {int(r['away_goals'])}", axis=1
+                        ),
+                        "Away Team": week_matches["away_team"],
+                        "Status": week_matches.get("is_simulated", True).map(
+                            lambda sim: "Simulated" if sim else "Played"
+                        ),
+                    })
+
+                    st.dataframe(
+                        display_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Home Team": st.column_config.TextColumn("Home Team", width="medium"),
+                            "Score": st.column_config.TextColumn("Score", width="small"),
+                            "Away Team": st.column_config.TextColumn("Away Team", width="medium"),
+                            "Status": st.column_config.TextColumn("Status", width="small"),
+                        },
+                    )
         else:
             # For later, to store results of simulation in the session data
             if "multi_sim_results" not in st.session_state:

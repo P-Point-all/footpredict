@@ -5,8 +5,9 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 from src.utils import highlight_standing_rows
+import os
 
-API_URL = "http://localhost:8000/api/v1"
+API_URL = os.getenv("API_URL", "http://localhost:8000/api/v1").rstrip("/")
 
 MODEL_OPTIONS = {
     "dynamic_bivariate": "Dynamic Bivariate Poisson (Koopman & Lit)",

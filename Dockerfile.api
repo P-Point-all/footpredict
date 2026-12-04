@@ -1,0 +1,26 @@
+# Dockerfile.api
+FROM python:3.14-slim
+
+# Install uv for fast, deterministic dependency resolution
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+WORKDIR /app
+
+# Copy dependency files first to leverage Docker layer caching
+COPY pyproject.toml uv.lock* ./
+
+# Install dependencies into the system environment (no venv needed inside container)
+RUN uv sync --frozen --no-dev --no-install-project || uv pip install --system -r pyproject.toml
+
+# Copy strictly what the API needs
+COPY api.py ./
+COPY src/ ./src/
+
+EXPOSE 8000
+
+# Healthcheck to ensure API is ready before Streamlit starts
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')" || exit 1
+
+# Run FastAPI server (replace api:app with src.api:app if api.py is inside src/)
+CMD ["uv", "run", "--no-sync", "uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]

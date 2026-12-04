@@ -31,6 +31,15 @@ MODEL_CLASSES: dict[ModelType, type[BaseFootballModel]] = {
 }
 
 # =====================================================================
+# --- HEALTH CHECK ---
+# =====================================================================
+
+@app.get("/api/v1/health", tags=["System"])
+def health_check() -> dict[str, str]:
+    """Lightweight liveness probe for Docker and cloud orchestrators."""
+    return {"status": "ok"}
+
+# =====================================================================
 # --- SESSION MANAGEMENT ---
 # =====================================================================
 def get_session_state(session_id: str) -> dict[str, Any]:

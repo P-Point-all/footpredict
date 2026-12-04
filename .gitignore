@@ -10,3 +10,8 @@ wheels/
 .venv
 # Fondation article
 model_foot.pdf
+
+.vscode/
+
+# Environment variables
+.env
